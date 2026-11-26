@@ -262,15 +262,12 @@
   const modalStack = [];
 
   function closeModal() { // 关闭全部弹窗
-    modalStack.length = 0;
-    $('#modal-root').innerHTML = '';
+    while (modalStack.length) closeTopModal();
   }
 
   function closeTopModal() { // 只关闭最上层弹窗
-    const entry = modalStack.pop();
-    if (!entry) return;
-    entry.mask.remove();
-    entry.modal.remove();
+    const entry = modalStack[modalStack.length - 1];
+    if (entry) entry.close();
   }
 
   function openModal(opts) {
@@ -289,15 +286,17 @@
       + '<div class="modal-body">' + (opts.body || '') + '</div>' + foot;
     root.appendChild(mask);
     root.appendChild(modal);
-    const entry = { mask: mask, modal: modal };
-    modalStack.push(entry);
     // 关闭自己：从栈中移除并移除 DOM，不影响底下的其它弹窗
     const close = function () {
       const i = modalStack.indexOf(entry);
-      if (i >= 0) modalStack.splice(i, 1);
+      if (i < 0) return;
+      modalStack.splice(i, 1);
       mask.remove();
       modal.remove();
+      if (opts.onClose) opts.onClose();
     };
+    const entry = { close };
+    modalStack.push(entry);
     mask.addEventListener('click', function (e) { if (e.target === mask && opts.closable !== false) close(); });
     // 绑定所有关闭按钮（头部 ✕ 与底部「关闭」等多个都生效），均只关闭本层
     $$('[data-modal-close]', modal).forEach(function (btn) {
@@ -311,14 +310,14 @@
       const m = openModal({
         title: opts.title || '确认操作',
         size: 'sm',
+        onClose: function () { resolve(false); },
         // pre-line：调用方传多行文案（如"删除对话时顺带说明缓存也会删"）时能正常换行，
         // 而不是把 \n 渲染成一个空格
         body: '<p style="font-size:13.5px;color:var(--text-secondary);line-height:1.7;white-space:pre-line">' + MD.escapeHtml(opts.message || '') + '</p>',
-        foot: '<button class="btn btn-default" data-no>取消</button>'
+        foot: '<button class="btn btn-default" data-modal-close>取消</button>'
           + '<button class="btn ' + (opts.danger ? 'btn-danger' : 'btn-primary') + '" data-yes>' + (opts.okText || '确定') + '</button>'
       });
-      m.modal.querySelector('[data-no]').addEventListener('click', function () { m.close(); resolve(false); });
-      m.modal.querySelector('[data-yes]').addEventListener('click', function () { m.close(); resolve(true); });
+      m.modal.querySelector('[data-yes]').addEventListener('click', function () { resolve(true); m.close(); });
     });
   }
 
@@ -3527,16 +3526,16 @@
       + '<div class="form-hint">欢迎支持 CF Coach 的迭代。你自愿分享的测试数据会帮助我们改进回答质量、响应速度和稳定性。</div>'
       + '<label style="display:block;margin-top:10px"><input type="checkbox" data-research-enabled disabled aria-describedby="research-scope"> '
       + '在本机记录教练问答（默认开启）</label>'
-      + '<div id="research-scope" class="form-hint">开启后，本机最多保存最近 500 轮的题目难度分、响应耗时、失败情况和限长的问答文本。关闭后停止记录，可随时清除已有研究数据。</div>'
-      + '<div class="form-hint">分享的脱敏数据包括题目难度、耗时、失败情况和问答长度区间，排除问答原文、身份信息与密钥。由你决定是否分享。</div>'
+      + '<div id="research-scope" class="form-hint">开启后，本机最多保存最近 500 轮的题目难度分、响应耗时、失败情况和限长的问答文本，并保留最多 100 份复现记录。关闭后停止记录，可随时清除已有研究数据。</div>'
+      + '<div class="form-hint">研究包包含每轮问答的统计和脱敏问答内容，也包含已留存的原始题面、样例及题解、暴力解、数据生成器等源码。可以先下载 ZIP 检查内容，再决定是否提交。</div>'
       + '<div class="form-hint" data-research-status role="status">正在读取本机记录…</div>'
       + '<div style="display:flex;gap:10px;flex-wrap:wrap;margin-top:8px">'
-      + '<button class="btn btn-default" data-research-export disabled>导出脱敏研究包 (ZIP)</button>'
+      + '<button class="btn btn-default" data-research-export disabled>导出研究包 (ZIP)</button>'
       + '<button class="btn btn-default" data-research-clear disabled>清除本机研究数据</button>'
       + '</div>'
       + '<div data-research-submission hidden style="margin-top:12px">'
       + '<div class="form-hint" data-research-recipient></div>'
-      + '<button class="btn btn-primary" data-research-submit disabled style="margin-top:6px">一键提交脱敏数据</button>'
+      + '<button class="btn btn-primary" data-research-submit disabled style="margin-top:6px">一键提交研究包</button>'
       + '<div class="form-hint" data-research-submit-result role="status"></div>'
       + '</div></section>'
       + '<div class="form-group"><label class="form-label">诊断包（出问题时发给开发者）</label>'
@@ -3585,7 +3584,8 @@
       submitButton.disabled = disabled || !canSubmit || submission.recordCount === 0;
       if (canSubmit) {
         recipient.textContent = '活动「' + submission.campaign + '」 · 接收方 ' + submission.recipient
-          + ' · ' + submission.recordCount + ' 条待提交';
+          + ' · ' + submission.recordCount + (submission.pending ? ' 条待重试' : ' 条待提交');
+        submitButton.textContent = submission.pending ? '重试提交研究包' : '一键提交研究包';
         const receipt = state.researchReceipt;
         if (receipt && receipt.recipient === submission.recipient && receipt.campaign === submission.campaign && !submitResult.textContent) {
           submitResult.textContent = receipt.message;
@@ -3624,7 +3624,7 @@
     });
 
     exportButton.addEventListener('click', async function () {
-      render('正在生成脱敏研究包…');
+      render('正在生成研究包…');
       try {
         const response = await fetch('/api/research/export', { cache: 'no-store' });
         if (response.status === 409) {
@@ -3633,7 +3633,10 @@
           toast('暂无可导出的研究记录', 'info');
           return;
         }
-        if (!response.ok) throw new Error('HTTP ' + response.status);
+        if (!response.ok) {
+          const detail = await response.json().catch(function () { return {}; });
+          throw new Error(detail.error || '导出研究包失败，请重试。');
+        }
         const url = URL.createObjectURL(await response.blob());
         const link = document.createElement('a');
         link.href = url;
@@ -3645,7 +3648,7 @@
         }
         toast('已发起研究包下载', 'success');
       } catch (e) {
-        toast('导出研究包失败，请重试', 'error');
+        toast(e.message || '导出研究包失败，请重试。', 'error');
       } finally {
         render();
       }
@@ -3653,33 +3656,27 @@
 
     submitButton.addEventListener('click', async function () {
       if (submitting) return;
+      submitting = true;
       render('正在读取待提交记录…');
       try {
         await refreshSubmission();
-      } catch (e) {
-        submitResult.textContent = '无法读取待提交记录，请重试。';
-        return;
-      } finally {
+        if (!section.isConnected || !submission.available || !submission.recordCount) return;
+        const preview = submission;
+        const ok = await confirmModal({
+          title: preview.pending ? '重试提交研究包' : '提交研究包',
+          message: '将向 ' + preview.recipient + (preview.pending ? ' 重试提交' : ' 提交') + '「' + preview.campaign + '」的 '
+            + preview.recordCount + ' 条研究记录。\n\n研究包包含每轮的统计和脱敏问答，以及已留存的原始题面、样例、题解、暴力解和数据生成器等源码。'
+            + '你可以取消并先导出 ZIP 检查内容。清除本机记录无法撤回已提交的数据。',
+          okText: '确认提交研究包'
+        });
+        if (!ok || !section.isConnected) return;
+        submitResult.textContent = '正在提交研究包…';
         render();
-      }
-      if (!section.isConnected || !submission.available || !submission.recordCount) return;
-      const preview = submission;
-      const ok = await confirmModal({
-        title: '提交脱敏研究数据',
-        message: '将向 ' + preview.recipient + ' 提交「' + preview.campaign + '」的 ' + preview.recordCount
-          + ' 条脱敏记录，包含题目难度、耗时、失败情况和问答长度区间。清除本机记录无法撤回已提交的数据。',
-        okText: '确认提交'
-      });
-      if (!ok || submitting || !section.isConnected) return;
-      submitting = true;
-      submitResult.textContent = '正在提交脱敏研究数据…';
-      render();
-      try {
         const result = await api('/api/research/submission', {
           method: 'POST', body: JSON.stringify({ confirm: true, recordCount: preview.recordCount })
         });
-        submission = Object.assign({}, preview, { recordCount: result.remainingCount });
-        const message = '已提交 ' + result.recordCount + ' 条脱敏记录，回执 ' + result.receipt;
+        submission = Object.assign({}, preview, { recordCount: result.remainingCount, pending: false });
+        const message = '已提交 ' + result.recordCount + ' 条研究记录，回执 ' + result.receipt;
         state.researchReceipt = { recipient: preview.recipient, campaign: preview.campaign, message };
         submitResult.textContent = message;
         toast('研究数据已提交', 'success');

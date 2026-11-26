@@ -30,6 +30,9 @@ const diagbundle = require('./lib/diagbundle');
 const ideLib = require('./lib/ide');
 const { createResearchStore } = require('./lib/research-data');
 const { createResearchUpload, readDestination, ResearchUploadError } = require('./lib/research-upload');
+const { isFailureCategory, modelHttpFailureCategory, getModelFailureCategory, tagModelFailure, emitModelEvent } = require('./lib/research-diagnostics');
+const { cleanResearchExcerpt, scrubResearchMaterial } = require('./lib/research-excerpt');
+const { captureReproduction } = require('./lib/research-reproduction');
 
 const ROOT = __dirname;
 const PUBLIC_DIR = path.join(ROOT, 'public');
@@ -690,6 +693,7 @@ function makeAgentCall(deps) {
       const text = await callAgentLLM({
         provider: tuned.provider,
         model: tuned.model,
+        onModelEvent: deps.onModelEvent,
         system: opts.system,
         messages: [{ role: 'user', content: opts.user }],
         // 默认挂上本次生成的取消信号：路由/选题评估/手算锚点这些辅助调用也必须能被"停止"打断，
@@ -1134,23 +1138,30 @@ async function callAgentLLM(o) {
     if (o.signal.aborted) onOuterAbort();
     else o.signal.addEventListener('abort', onOuterAbort, { once: true });
   }
+  const reportFailure = (category) => emitModelEvent(o.onModelEvent, { type: 'failure', category });
+  const failedCall = (error, fallback) => {
+    if (o.signal?.aborted) return new Error('已取消');
+    if (ctrl.signal.aborted || error?.name === 'TimeoutError' || error?.name === 'AbortError') {
+      reportFailure('timeout');
+      return tagModelFailure(new Error('单次模型调用超时（12 分钟）'), 'timeout');
+    }
+    reportFailure(fallback);
+    return tagModelFailure(error, fallback);
+  };
+  const fetchOnce = async (retry) => {
+    if (o.signal?.aborted) throw new Error('已取消');
+    emitModelEvent(o.onModelEvent, { type: 'attempt', retry, recovery: false });
+    try {
+      return await fetch(cu.url, {
+        method: 'POST', headers: cu.headers, body: JSON.stringify(bodyObj), signal: ctrl.signal
+      });
+    } catch (error) { throw failedCall(error, 'network'); }
+  };
   let res;
-  try {
-    res = await fetch(cu.url, {
-      method: 'POST',
-      headers: cu.headers,
-      body: JSON.stringify(bodyObj),
-      signal: ctrl.signal
-    });
-  } catch (e) {
-    clearTimeout(timer);
-    if (o.signal && o.signal.aborted) throw new Error('已取消');
-    if (e && (e.name === 'AbortError' || e.name === 'TimeoutError')) throw new Error('单次模型调用超时（12 分钟）');
-    throw e;
-  }
   // 个别服务不认识 stream_options.include_usage / max_tokens 上限更小 → 去掉/调小后重试一次
   // （token 统计会退化为估算、输出上限回到服务默认值，都不影响讲解本身）
-  if (!res.ok && (bodyObj.stream_options || bodyObj.max_tokens || bodyObj.reasoning_effort)) {
+  const retryUnsupportedOptions = async () => {
+    if (![400, 422].includes(res.status) || !(bodyObj.stream_options || bodyObj.max_tokens || bodyObj.reasoning_effort)) return;
     const detail = await upstreamErrorText(res).catch(() => '');
     let retry = false;
     if (bodyObj.stream_options && /stream_options|include_usage|unknown|unrecognized|invalid.*(field|param)/i.test(detail)) {
@@ -1166,13 +1177,14 @@ async function callAgentLLM(o) {
       delete bodyObj.reasoning_effort; retry = true;
     }
     if (retry) {
-      res = await fetch(cu.url, {
-        method: 'POST', headers: cu.headers, body: JSON.stringify(bodyObj), signal: ctrl.signal
-      });
+      reportFailure('unsupported_options');
+      res = await fetchOnce(true);
     } else {
-      throw new Error(detail || ('上游返回 HTTP ' + res.status));
+      const category = modelHttpFailureCategory(res.status);
+      reportFailure(category);
+      throw tagModelFailure(new Error(detail || ('上游返回 HTTP ' + res.status)), category);
     }
-  }
+  };
   let finishReason = '';
   let reasonTail = '';    // 思考的尾巴：被截断时 harness 要把它当输入喂回去（只留尾巴，整段太长）
   const pumpOnce = async () => {
@@ -1194,8 +1206,18 @@ async function callAgentLLM(o) {
     return text;
   };
   try {
-    if (!res.ok) throw new Error(await upstreamErrorText(res));
-    let text = await pumpOnce();
+    res = await fetchOnce(false);
+    await retryUnsupportedOptions();
+    if (!res.ok) {
+      const category = modelHttpFailureCategory(res.status);
+      reportFailure(category);
+      throw tagModelFailure(new Error(await upstreamErrorText(res)), category);
+    }
+    const text = await pumpOnce().catch((error) => {
+      const transport = /fetch failed|terminated|econn\w+|und_err|socket hang up|network error/i.test(
+        [error?.message, error?.cause?.code].join(' '));
+      throw failedCall(error, transport ? 'network' : 'invalid_response');
+    });
     // 上限把预算吃光（推理型模型常见：思考用满 → finish_reason=length 且正文为空）：
     // **不再**去掉 max_tokens 原样重试 —— 去掉上限等于把预算抬到服务商默认的 65,536，
     // 而这一层看不到问法、换不了话，只是把同一笔钱再烧一遍（实测一次这类重发就多花 6.5 万输出 token）。
@@ -1559,10 +1581,22 @@ async function handleChat(req, res) {
       const token = research.begin();
       if (token != null) observation = {
         token, conv: convPeek, question: userText, answer: '', outcome: 'failed',
-        firstResponseMs: null, durationMs: null, failedToolCalls: 0, hasRichAnswer: false
+        firstResponseMs: null, durationMs: null, failedToolCalls: 0, hasRichAnswer: false,
+        modelAttempts: 0, modelApiRetries: 0, modelRecoveryRetries: 0, modelFailedAttempts: 0,
+        modelFailureCategory: null, failureCategory: 'internal'
       };
     } catch { console.log('[research] 无法读取本地研究设置'); }
   }
+  const onModelEvent = observation ? (event) => {
+    if (event.type === 'attempt') {
+      observation.modelAttempts++;
+      if (event.retry) observation.modelApiRetries++;
+      if (event.recovery) observation.modelRecoveryRetries++;
+    } else if (event.type === 'failure') {
+      observation.modelFailedAttempts++;
+      observation.modelFailureCategory = isFailureCategory(event.category) ? event.category : 'unknown';
+    }
+  } : undefined;
 
   // ---- SSE 响应头 ----
   res.writeHead(200, {
@@ -1735,7 +1769,10 @@ async function handleChat(req, res) {
 
     /** 中断/取消：必须把消息状态与已生成内容落盘，否则会留下 status='streaming' 的僵尸消息 */
     const finalizeAborted = () => {
-      if (observation && userStopped) observation.outcome = 'cancelled';
+      if (observation) {
+        if (userStopped) observation.outcome = 'cancelled';
+        observation.failureCategory = userStopped ? null : 'client_disconnected';
+      }
       const has = !!(content || reasoning);
       // 用户主动点停止 → 一律记 'stopped'（哪怕还没收到任何内容，也不该显示成"生成失败"）；
       // 连接意外断开且没有任何内容 → 'error'
@@ -1840,7 +1877,7 @@ async function handleChat(req, res) {
         // agent 调用桥（模块级工厂）：工具循环与 cf_verify 共用同一份实现
         const { agentCall, agentModelLabel } = makeAgentCall({
           cfg, provider, model, send, signal: () => ctrl.signal,
-          stream: streamState
+          stream: streamState, onModelEvent
         });
 
         /**
@@ -2064,6 +2101,7 @@ async function handleChat(req, res) {
         });
 
         const runTurnHooks = {
+          onModelEvent,
           onDelta: (t) => {
             streamState.content += t;
             if (assistantTarget) assistantTarget.content = streamState.content;
@@ -2160,6 +2198,7 @@ async function handleChat(req, res) {
             signal: ctrl.signal,
             maxTokens: (cfg.maxOutputTokens > 0) ? cfg.maxOutputTokens : 0,
             maxSteps: 6,
+            modelRecovery: true,
             ...runTurnHooks
           });
         }
@@ -2196,6 +2235,7 @@ async function handleChat(req, res) {
             signal: ctrl.signal,
             maxTokens: (cfg.maxOutputTokens > 0) ? cfg.maxOutputTokens : 0,
             maxSteps: 6,
+            modelRecovery: true,
             ...runTurnHooks
           });
         }
@@ -2238,7 +2278,12 @@ async function handleChat(req, res) {
           }
         }
         if (ctrl.signal.aborted) { finalizeAborted(); return; }
-        if (observation && result && result.hasAnswer && content.trim()) observation.answer = content;
+        if (observation) {
+          if (result?.hasAnswer && content.trim()) observation.answer = content;
+          if (!observation.answer && !observation.hasRichAnswer) {
+            observation.failureCategory = result?.answerFailureCategory || 'no_answer';
+          }
+        }
         if (!String(content || '').trim()) {
           content = '**这一轮没有产出正文。**\n\n'
             + '- 本轮工具调用：' + ((result && result.toolsUsed && result.toolsUsed.join(' → ')) || '（无）') + '\n'
@@ -2621,8 +2666,10 @@ async function handleChat(req, res) {
       const finalMsg = (conv.messages.find((m) => m.id === assistantMsgId)) || null;
       if (observation && !res.destroyed && finalMsg && finalMsg.status === 'done' && (observation.answer || observation.hasRichAnswer)) {
         observation.outcome = 'success';
+        observation.failureCategory = null;
         if (observation.firstResponseMs == null) observation.firstResponseMs = performance.now() - startedAt;
       }
+      if (observation && res.destroyed) observation.failureCategory = 'client_disconnected';
       send('done', { message: finalMsg });
       // 对话结束后异步更新学员信息卡（不阻塞响应；失败静默）
       // 只传"学员侧证据"（他的代码 / 他的提问 / 难度偏离）——绝不把助手讲解当证据
@@ -2636,6 +2683,7 @@ async function handleChat(req, res) {
         return;
       }
       // 异常也要走统一收尾：否则消息停不下来（界面转圈）或留着"正在运行"的步骤
+      if (observation) observation.failureCategory = getModelFailureCategory(e);
       finalizeStopped('error', friendlyError(e));
       send('error', { message: friendlyError(e), content, reasoning });
     }
@@ -2730,19 +2778,61 @@ function recordResearchTurn(turn, mode, durationMs) {
   let problemRatingSource = 'unknown';
   if (meta.source === 'cf' && !meta.classifiedAt) problemRatingSource = 'official';
   if (meta.source === 'pasted' || meta.source === 'manual') problemRatingSource = 'estimated';
+  if (turn.token !== research.begin()) return;
+  let reproduction = null;
+  try { reproduction = captureReproduction(turn.conv, turn.question); }
+  catch { console.log('[research] 无法保留本机复现材料'); }
   research.record(turn.token, {
     mode,
     outcome: turn.outcome,
     failureCount: turn.outcome === 'failed' ? 1 : 0,
     failedToolCalls: turn.failedToolCalls,
+    modelAttempts: turn.modelAttempts,
+    modelApiRetries: turn.modelApiRetries,
+    modelRecoveryRetries: turn.modelRecoveryRetries,
+    modelFailedAttempts: turn.modelFailedAttempts,
+    modelFailureCategory: turn.modelFailureCategory,
+    failureCategory: turn.failureCategory,
     durationMs,
     firstResponseMs: turn.firstResponseMs,
     problemRating,
     problemRatingSource,
     question: turn.question,
     answer: turn.answer,
-    hasRichAnswer: turn.hasRichAnswer
+    hasRichAnswer: turn.hasRichAnswer,
+    reproduction
   });
+}
+
+function researchPrivateValues() {
+  const cfg = loadConfig();
+  return [cfg.cfHandle, researchDestination?.campaignToken, ...cfg.providers.flatMap((provider) => [
+    provider?.apiKey,
+    ...Object.entries(provider?.extraHeaders || {}).filter(([name]) => /auth|token|cookie|key|secret/i.test(name)).map(([, value]) => value)
+  ])];
+}
+
+function researchPackageSanitizer() {
+  const values = researchPrivateValues();
+  return (text, kind) => kind === 'qa' ? cleanResearchExcerpt(text, values, 8192) : scrubResearchMaterial(text, values, kind === 'source');
+}
+
+function sendResearchZip(res, name, zip) {
+  res.writeHead(200, {
+    'Content-Type': 'application/zip',
+    'Content-Disposition': 'attachment; filename="' + name + '"',
+    'Content-Length': zip.length,
+    'Cache-Control': 'no-store',
+    'X-Content-Type-Options': 'nosniff',
+    'Cross-Origin-Resource-Policy': 'same-origin'
+  });
+  res.end(zip);
+}
+
+function requireResearchJson(req) {
+  if (!/^application\/json(?:\s*;|$)/i.test(req.headers['content-type'] || '')) {
+    throw new HttpError(415, '研究数据操作需要 JSON 请求');
+  }
 }
 
 async function handleResearch(req, res, pathname) {
@@ -2753,9 +2843,7 @@ async function handleResearch(req, res, pathname) {
       return;
     }
     if (req.method === 'PUT' && pathname === '/api/research/settings') {
-      if (!/^application\/json(?:\s*;|$)/i.test(req.headers['content-type'] || '')) {
-        throw new HttpError(415, '研究设置需要 JSON 请求');
-      }
+      requireResearchJson(req);
       const body = await readBody(req, 1024);
       if (!body || typeof body.enabled !== 'boolean') throw new HttpError(400, 'enabled 必须是布尔值');
       sendJSON(res, 200, research.setEnabled(body.enabled));
@@ -2771,29 +2859,18 @@ async function handleResearch(req, res, pathname) {
         return;
       }
       if (req.method === 'POST') {
-        if (!/^application\/json(?:\s*;|$)/i.test(req.headers['content-type'] || '')) {
-          throw new HttpError(415, '提交研究数据需要 JSON 请求');
-        }
+        requireResearchJson(req);
         const input = await readBody(req, 1024);
         if (!input || input.confirm !== true || !Number.isInteger(input.recordCount) || input.recordCount < 1) {
           throw new HttpError(400, '请确认待提交的研究记录数');
         }
-        sendJSON(res, 200, await researchUpload.submit(input.recordCount));
+        sendJSON(res, 200, await researchUpload.submit(input.recordCount, researchPackageSanitizer()));
         return;
       }
     }
     if (req.method === 'GET' && pathname === '/api/research/export') {
       if (!research.status().recordCount) throw new HttpError(409, '暂无研究记录可导出');
-      const zip = research.exportZip();
-      res.writeHead(200, {
-        'Content-Type': 'application/zip',
-        'Content-Disposition': 'attachment; filename="cfcoach-research.zip"',
-        'Content-Length': zip.length,
-        'Cache-Control': 'no-store',
-        'X-Content-Type-Options': 'nosniff',
-        'Cross-Origin-Resource-Policy': 'same-origin'
-      });
-      res.end(zip);
+      sendResearchZip(res, 'cfcoach-research.zip', research.exportZip(researchPackageSanitizer()));
       return;
     }
     throw new HttpError(404, 'Not Found');

@@ -51,7 +51,7 @@ CF Coach 是一个桌面应用（Electron + 零依赖 Node 服务），把一道
   —— 每次调用都是一次真金白银的请求。编辑器下面可以自己填 stdin，按 **「▶ 运行」** 走本机运行器跑一次。
   右边并排一栏**讲题报告**：写代码时一直看得见这道题的讲解（有图文文档就显示图文，
   否则显示最后一段文字讲解），不用来回切页面。
-- **本地优先**。对话和教练研究记录保存在本机，由你决定是否分享脱敏研究包。
+- **本地优先**。对话和教练研究记录保存在本机，由你决定是否分享研究包。
 
 ---
 
@@ -305,9 +305,9 @@ data/
 - 数据目录：打包版就在 exe 旁的 `data/`（便携，整个文件夹拷走即迁移），桌面版与浏览器通道的诊断日志在
   `%APPDATA%\codeforces-coach`。两者都写在 `.gitignore` 里、**永不进入仓库**——仓库里只有源码与技能，
   不会有你的对话、工作区、题面缓存或密钥；
-- 教练问答研究记录默认开启，数据保存在本机。你可以在 **设置 → 数据 → 教练问答研究数据** 关闭记录、清除本机研究记录，或下载脱敏 ZIP。
-  ZIP 包含耗时、问答结果、题目难度、问答长度区间和字段说明。研究记录中的问答原文仅保存在本机。
-- 内测版配置接收服务后，参与者可在应用内确认并提交相同范围的脱敏指标。部署及批次 CSV 导出见[内测研究数据接收](#内测研究数据接收)。
+- 教练问答研究记录默认开启，数据保存在本机。你可以在 **设置 → 数据 → 教练问答研究数据** 关闭记录、清除本机研究记录，或下载研究 ZIP。
+  包内按问答轮次保存响应耗时、失败情况、模型重试、题目难度、脱敏问答，以及已留存的题面、样例、题解、暴力解和生成器源码。
+- 配置接收服务后，用户每次确认提交都会发送待提交轮次的完整 ZIP。可先下载检查问答、题面和代码，再决定是否分享。部署、批次 CSV 导出和原包下载见[内测研究数据接收](#内测研究数据接收)。
 - 应用连接 Codeforces 获取题目和提交数据，连接你配置的模型服务生成回答。
 - Python / Node 生成的代码运行在受限沙箱里（独立临时目录、默认禁网）。
   **C++ 无法用这种方式限制**，只做超时与进程树清理——请只使用你信任的模型。
@@ -316,7 +316,7 @@ data/
 ### 内测研究数据接收
 
 1. 在接收主机设置 `CFCOACH_RESEARCH_CAMPAIGN`（例如 `pilot-2026`）、`CFCOACH_RESEARCH_CAMPAIGN_TOKEN`（客户端提交令牌）和 `CFCOACH_RESEARCH_ADMIN_TOKEN`（管理员导出令牌），然后运行 `npm run research:collector`。用 `node -p "require('node:crypto').randomBytes(32).toString('hex')"` 分别生成两个令牌。服务默认为 `127.0.0.1:3211`，可通过 `CFCOACH_RESEARCH_HOST` 和 `CFCOACH_RESEARCH_PORT` 调整。
-2. 将 `CFCOACH_RESEARCH_DATA_DIR` 指向支持硬链接、有持久存储的私有目录。通过 HTTPS 反向代理公开 `POST /v1/research/submissions`，并设置 512 KiB 请求体上限和适当的请求频率上限。接收主机可以通过回环地址导出 CSV。
+2. 将 `CFCOACH_RESEARCH_DATA_DIR` 指向支持硬链接、有持久存储的私有目录。通过 HTTPS 反向代理公开 `POST /v1/research/submissions`，并将请求体上限设为 64 MiB。管理员导出接口可仅通过接收主机的回环地址访问。
 3. 在客户端源码的 `server.js` 同目录或桌面包的 `resources/app/` 中放置下面的 `cfcoach-research-campaign.json`，替换示例地址和批次配置，然后重启客户端。管理员令牌留在接收主机。本机联调时，地址可用 `http://127.0.0.1:3211`。
 
 ```json
@@ -327,15 +327,24 @@ data/
 }
 ```
 
-设置页会显示接收方和待提交条数，用户确认提交后取得回执。管理员可在接收主机执行以下命令导出批次 CSV。
+已有部署请先升级接收端，再更新客户端。新客户端发送 V3 ZIP，新接收端也兼容 V1、V2 JSON，旧记录中缺失的指标在 CSV 中留空。
+
+设置页会显示接收方、活动和待提交条数，用户确认提交后取得回执。管理员可在接收主机用以下命令导出批次 CSV。
 
 ```powershell
 Invoke-WebRequest -Uri 'http://127.0.0.1:3211/v1/research/export.csv?campaign=pilot-2026' -Headers @{ Authorization = "Bearer $env:CFCOACH_RESEARCH_ADMIN_TOKEN" } -OutFile 'pilot-2026.csv'
 ```
 
+按回执下载时，将实际回执 UUID 填入 `$researchReceipt`。该接口返回当时接收的 V3 ZIP 原文件。
+
+```powershell
+$researchReceipt = 'REPLACE_WITH_RECEIPT_UUID'
+Invoke-WebRequest -Uri "http://127.0.0.1:3211/v1/research/package.zip?campaign=pilot-2026&receipt=$researchReceipt" -Headers @{ Authorization = "Bearer $env:CFCOACH_RESEARCH_ADMIN_TOKEN" } -OutFile "pilot-2026-$researchReceipt.zip"
+```
+
 ### 出问题时：把现场发出来
 
-上面这些数据都留在那台机器上——这正是"远程排障只能靠猜"的原因。**设置 → 数据存储 → 诊断包**
+诊断文件保存在发生问题的设备上。**设置 → 数据存储 → 诊断包**
 会写出一份纯文本 `.txt`：运行环境（应用/Electron/Chromium 版本、数据目录）、模型配置、应用与抓取日志、
 题面缓存台账、每个工作区的验证结论、最近几个会话的尾部消息。API key、cookie、邮箱、系统用户名都已打码，完整题面与
 完整解题代码不进包，所以可以直接发出来。界面起不来时用命令行生成同一份文件：

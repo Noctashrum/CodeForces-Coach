@@ -57,7 +57,7 @@ contract → solution ∥ brute force ∥ generator (three isolated agents, in p
   press **▶ Run** to execute your code through the same local runner the harness uses. Next to the editor sits a
   **report pane**: the coach's explanation for this problem stays on screen while you write (the rich HTML document
   when there is one, otherwise the latest text explanation), so you never have to switch pages to reread it.
-- **Local-first** — conversations and coach research records stay on your device. You choose whether to share a de-identified research export.
+- **Local-first** — conversations and coach research records are stored on your device. You choose whether to share a research package.
 
 ---
 
@@ -336,9 +336,10 @@ data/
 └── window-state.json       # desktop window position
 ```
 
-- Coach research recording is on by default. Use **Settings → Data → 教练问答研究数据** to turn it off, clear the local records, or download a ZIP with de-identified metrics and a data dictionary.
-  The ZIP contains timing, outcomes, problem difficulty, and question and answer length ranges. The research copy of the message text stays on your device.
-- A testing build with a configured collector offers in-app submission of the same de-identified metrics after confirmation. See the [collector setup guide](README.zh-CN.md#内测研究数据接收).
+- Coach research recording is on by default. Use **Settings → Data → 教练问答研究数据** to turn it off, clear the local records, or download the research ZIP.
+  It includes per-turn timing, failures, model retries, problem difficulty, and scrubbed question and answer text. Each turn can also include the available problem statement, samples, and solution, brute-force, and generator source files.
+- When a collector is configured, confirming submission sends the full ZIP for the pending turns. Download the ZIP first to review the text, samples, and code you intend to share. The settings page shows the recipient, campaign, and number of turns awaiting submission.
+- Upgrade the collector before deploying clients that submit version 3 ZIPs. The updated collector still accepts legacy JSON, provides batch CSVs, and lets administrators retrieve the original ZIP by receipt. See the [collector setup guide](README.zh-CN.md#内测研究数据接收).
 - The app connects to Codeforces for problem and submission data and to your configured model provider for inference.
 - Generated code runs in a restricted sandbox for Python/Node (own temp dir, network off by default).
   **C++ cannot be sandboxed that way** — only timeouts and process-tree cleanup apply, so use models you trust.
@@ -346,7 +347,7 @@ data/
 
 ### When something breaks on someone else's machine
 
-Everything above stays on that machine — which is exactly why debugging it remotely used to be guesswork.
+The diagnostic files are stored on the affected machine.
 **Settings → Data & storage → Diagnostics bundle** writes one plain-text `.txt` with the environment (app /
 Electron / Chromium version, data dirs), the model config, the app and fetch logs, the statement-cache ledger,
 every workspace's verification verdict, the tail of the last few conversations. API keys, cookies, e-mails and OS usernames are masked, and
