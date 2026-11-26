@@ -51,7 +51,7 @@ CF Coach 是一个桌面应用（Electron + 零依赖 Node 服务），把一道
   —— 每次调用都是一次真金白银的请求。编辑器下面可以自己填 stdin，按 **「▶ 运行」** 走本机运行器跑一次。
   右边并排一栏**讲题报告**：写代码时一直看得见这道题的讲解（有图文文档就显示图文，
   否则显示最后一段文字讲解），不用来回切页面。
-- **本地优先**：便携文件夹、本地文件、无遥测、无账号，除模型 API 外零上传。
+- **本地优先**。对话和教练研究记录保存在本机，由你决定是否分享脱敏研究包。
 
 ---
 
@@ -298,17 +298,40 @@ data/
 ├── cf-fetch.log            # CF 抓取日志（哪一步成功、是否用了缓存）
 ├── profile-card.json       # 学员画像（宏观层面）
 ├── profile-log.jsonl       # 画像更新审计（应用了什么、拒收了什么、为什么）
+├── research-data/          # 本机教练研究记录及设置
 └── window-state.json       # 桌面窗口位置
 ```
 
 - 数据目录：打包版就在 exe 旁的 `data/`（便携，整个文件夹拷走即迁移），桌面版与浏览器通道的诊断日志在
   `%APPDATA%\codeforces-coach`。两者都写在 `.gitignore` 里、**永不进入仓库**——仓库里只有源码与技能，
   不会有你的对话、工作区、题面缓存或密钥；
-- 无遥测、无账号、无统计上报。唯一的对外请求是你配置的模型 API，以及取题时的 codeforces.com
-  （CF 页面自己会去加载 Cloudflare 的挑战资源，那是页面的行为，不是我们在上报）；
+- 教练问答研究记录默认开启，数据保存在本机。你可以在 **设置 → 数据 → 教练问答研究数据** 关闭记录、清除本机研究记录，或下载脱敏 ZIP。
+  ZIP 包含耗时、问答结果、题目难度、问答长度区间和字段说明。研究记录中的问答原文仅保存在本机。
+- 内测版配置接收服务后，参与者可在应用内确认并提交相同范围的脱敏指标。部署及批次 CSV 导出见[内测研究数据接收](#内测研究数据接收)。
+- 应用连接 Codeforces 获取题目和提交数据，连接你配置的模型服务生成回答。
 - Python / Node 生成的代码运行在受限沙箱里（独立临时目录、默认禁网）。
   **C++ 无法用这种方式限制**，只做超时与进程树清理——请只使用你信任的模型。
 - 富文档运行在带 CSP 的沙箱 iframe 中，禁止一切外部请求。
+
+### 内测研究数据接收
+
+1. 在接收主机设置 `CFCOACH_RESEARCH_CAMPAIGN`（例如 `pilot-2026`）、`CFCOACH_RESEARCH_CAMPAIGN_TOKEN`（客户端提交令牌）和 `CFCOACH_RESEARCH_ADMIN_TOKEN`（管理员导出令牌），然后运行 `npm run research:collector`。用 `node -p "require('node:crypto').randomBytes(32).toString('hex')"` 分别生成两个令牌。服务默认为 `127.0.0.1:3211`，可通过 `CFCOACH_RESEARCH_HOST` 和 `CFCOACH_RESEARCH_PORT` 调整。
+2. 将 `CFCOACH_RESEARCH_DATA_DIR` 指向支持硬链接、有持久存储的私有目录。通过 HTTPS 反向代理公开 `POST /v1/research/submissions`，并设置 512 KiB 请求体上限和适当的请求频率上限。接收主机可以通过回环地址导出 CSV。
+3. 在客户端源码的 `server.js` 同目录或桌面包的 `resources/app/` 中放置下面的 `cfcoach-research-campaign.json`，替换示例地址和批次配置，然后重启客户端。管理员令牌留在接收主机。本机联调时，地址可用 `http://127.0.0.1:3211`。
+
+```json
+{
+  "collectorUrl": "https://research.example.org",
+  "campaign": "pilot-2026",
+  "campaignToken": "REPLACE_WITH_CAMPAIGN_TOKEN"
+}
+```
+
+设置页会显示接收方和待提交条数，用户确认提交后取得回执。管理员可在接收主机执行以下命令导出批次 CSV。
+
+```powershell
+Invoke-WebRequest -Uri 'http://127.0.0.1:3211/v1/research/export.csv?campaign=pilot-2026' -Headers @{ Authorization = "Bearer $env:CFCOACH_RESEARCH_ADMIN_TOKEN" } -OutFile 'pilot-2026.csv'
+```
 
 ### 出问题时：把现场发出来
 

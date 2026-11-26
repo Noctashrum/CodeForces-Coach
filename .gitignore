@@ -4,6 +4,7 @@
 /.electron-cache/
 /.npm-cache/
 /.pack-data-backup/
+/cfcoach-research-campaign.json
 *.log
 .env
 .env.*

@@ -28,6 +28,8 @@ const agentloop = require('./lib/agentloop');
 const cfreview = require('./lib/cfreview');
 const diagbundle = require('./lib/diagbundle');
 const ideLib = require('./lib/ide');
+const { createResearchStore } = require('./lib/research-data');
+const { createResearchUpload, readDestination, ResearchUploadError } = require('./lib/research-upload');
 
 const ROOT = __dirname;
 const PUBLIC_DIR = path.join(ROOT, 'public');
@@ -63,6 +65,11 @@ function ensureDir(dir) {
   fs.mkdirSync(dir, { recursive: true });
 }
 ensureDir(DATA_DIR); ensureDir(CONV_DIR); ensureDir(ARCH_DIR);
+const research = createResearchStore(DATA_DIR);
+let researchDestination = null;
+try { researchDestination = readDestination(ROOT); }
+catch { console.log('[research] 接收地址或内测批次配置无效'); }
+const researchUpload = createResearchUpload(research, researchDestination);
 cf.setCacheDir(DATA_DIR);   // 题目总表落盘缓存（data/cache/problemset.json），断网也能查 rating/tags
 workspace.setRoot(DATA_DIR); // 每题工作区（data/workspace/<会话id>/）：题解 / 暴力 / 生成器缓冲区
 ideLib.setRoot(DATA_DIR);    // 内嵌 IDE 的代码状态（data/ide/<题号>.json）：一题一份，跨会话复用
@@ -1506,6 +1513,7 @@ async function classifyProblem(conv, cfg, assistantContent) {
 }
 
 async function handleChat(req, res) {
+  const startedAt = performance.now();
   const body = await readBody(req);
   const convId = String(body.conversationId || '');
   /**
@@ -1545,6 +1553,17 @@ async function handleChat(req, res) {
     throw new HttpError(400, '会话里还没有任何用户消息，无法继续');
   }
 
+  let observation = null;
+  if (convPeek.mode === 'coach' && isLocalResearchRequest(req)) {
+    try {
+      const token = research.begin();
+      if (token != null) observation = {
+        token, conv: convPeek, question: userText, answer: '', outcome: 'failed',
+        firstResponseMs: null, durationMs: null, failedToolCalls: 0, hasRichAnswer: false
+      };
+    } catch { console.log('[research] 无法读取本地研究设置'); }
+  }
+
   // ---- SSE 响应头 ----
   res.writeHead(200, {
     'Content-Type': 'text/event-stream; charset=utf-8',
@@ -1553,6 +1572,17 @@ async function handleChat(req, res) {
     'X-Accel-Buffering': 'no'
   });
   const send = (type, data) => {
+    if (observation) {
+      if (type === 'delta' && !res.destroyed && observation.firstResponseMs == null && typeof data?.text === 'string' && data.text.trim()) {
+        observation.firstResponseMs = performance.now() - startedAt;
+      }
+      if (type === 'toolResult' && Array.isArray(data?.results)) {
+        for (const result of data.results) {
+          if (result?.ok === false) observation.failedToolCalls++;
+        }
+      }
+      if (type === 'done' || type === 'error' || type === 'stopped') observation.durationMs = performance.now() - startedAt;
+    }
     try { res.write('data: ' + JSON.stringify(Object.assign({ type }, data || {})) + '\n\n'); } catch {}
   };
   const hb = setInterval(() => { try { res.write(': ping\n\n'); } catch {} }, 15000);
@@ -1562,6 +1592,10 @@ async function handleChat(req, res) {
     activeGenerations.delete(convId);
     runStops.delete(convId);
     clearInterval(hb);
+    if (observation) {
+      try { recordResearchTurn(observation, mode, observation.durationMs ?? (performance.now() - startedAt)); }
+      catch { console.log('[research] 无法写入本地研究记录'); }
+    }
     try { res.end(); } catch {}
   };
   activeGenerations.add(convId);
@@ -1627,6 +1661,11 @@ async function handleChat(req, res) {
 
     const system = (conv.systemPrompt || cfg.systemPrompt || '').trim();
     const context = msgs.filter((m) => m.id !== assistantMsgId);
+    if (observation) {
+      observation.conv = conv;
+      const question = context.findLast((m) => m.role === 'user');
+      observation.question = question ? contentText(question.content) : '';
+    }
     const p = {
       temperature: conv.params.temperature != null ? conv.params.temperature : cfg.defaultParams.temperature,
       topP: conv.params.topP != null ? conv.params.topP : cfg.defaultParams.topP,
@@ -1668,6 +1707,7 @@ async function handleChat(req, res) {
     let turnVerification = null;
     const finalizeStopped = (status, errMsg) => {
       const t = assistantTarget || conv.messages.find((m) => m.id === assistantMsgId);
+      if (observation && t) observation.answer = t.content || content;
       if (t) {
         t.content = content;
         t.reasoning = reasoning;
@@ -1695,6 +1735,7 @@ async function handleChat(req, res) {
 
     /** 中断/取消：必须把消息状态与已生成内容落盘，否则会留下 status='streaming' 的僵尸消息 */
     const finalizeAborted = () => {
+      if (observation && userStopped) observation.outcome = 'cancelled';
       const has = !!(content || reasoning);
       // 用户主动点停止 → 一律记 'stopped'（哪怕还没收到任何内容，也不该显示成"生成失败"）；
       // 连接意外断开且没有任何内容 → 'error'
@@ -1889,6 +1930,7 @@ async function handleChat(req, res) {
            */
           onRichDoc: (a) => {
             if (assistantTarget) { assistantTarget.richDoc = a.html; assistantTarget.richDocPath = a.path; }
+            if (observation && a.html) observation.hasRichAnswer = true;
             send('richDoc', { messageId: assistantTarget ? assistantTarget.id : '', size: String(a.html || '').length });
           },
           /**
@@ -2196,6 +2238,7 @@ async function handleChat(req, res) {
           }
         }
         if (ctrl.signal.aborted) { finalizeAborted(); return; }
+        if (observation && result && result.hasAnswer && content.trim()) observation.answer = content;
         if (!String(content || '').trim()) {
           content = '**这一轮没有产出正文。**\n\n'
             + '- 本轮工具调用：' + ((result && result.toolsUsed && result.toolsUsed.join(' → ')) || '（无）') + '\n'
@@ -2576,6 +2619,10 @@ async function handleChat(req, res) {
       conv.updatedAt = Date.now();
       saveConv(conv);
       const finalMsg = (conv.messages.find((m) => m.id === assistantMsgId)) || null;
+      if (observation && !res.destroyed && finalMsg && finalMsg.status === 'done' && (observation.answer || observation.hasRichAnswer)) {
+        observation.outcome = 'success';
+        if (observation.firstResponseMs == null) observation.firstResponseMs = performance.now() - startedAt;
+      }
       send('done', { message: finalMsg });
       // 对话结束后异步更新学员信息卡（不阻塞响应；失败静默）
       // 只传"学员侧证据"（他的代码 / 他的提问 / 难度偏离）——绝不把助手讲解当证据
@@ -2662,6 +2709,99 @@ function diagOpts() {
     packed: /app\.asar/.test(String(process.resourcesPath || '')),
     extra: [{ name: '应用状态（会话数 / 缓存台账 / 服务商）', text: diagStateText() }]
   };
+}
+
+/* ---------------- 问答研究数据 ---------------- */
+
+function isLocalResearchRequest(req) {
+  const address = req.socket.remoteAddress;
+  if (!['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(address)) return false;
+  const host = req.headers.host;
+  if (!/^(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+)?$/.test(host)) return false;
+  const site = req.headers['sec-fetch-site'];
+  if (site && site !== 'same-origin' && site !== 'none') return false;
+  return !req.headers.origin || req.headers.origin === 'http://' + host;
+}
+
+function recordResearchTurn(turn, mode, durationMs) {
+  const meta = turn.conv.problemMeta || {};
+  const problemRating = meta.source === 'review' ? null : meta.rating;
+  // 经分类的 CF 元数据可能是用估算填补的官方缺值，旧会话无法区分。
+  let problemRatingSource = 'unknown';
+  if (meta.source === 'cf' && !meta.classifiedAt) problemRatingSource = 'official';
+  if (meta.source === 'pasted' || meta.source === 'manual') problemRatingSource = 'estimated';
+  research.record(turn.token, {
+    mode,
+    outcome: turn.outcome,
+    failureCount: turn.outcome === 'failed' ? 1 : 0,
+    failedToolCalls: turn.failedToolCalls,
+    durationMs,
+    firstResponseMs: turn.firstResponseMs,
+    problemRating,
+    problemRatingSource,
+    question: turn.question,
+    answer: turn.answer,
+    hasRichAnswer: turn.hasRichAnswer
+  });
+}
+
+async function handleResearch(req, res, pathname) {
+  if (!isLocalResearchRequest(req)) throw new HttpError(403, '研究数据只能从本机应用访问');
+  try {
+    if (req.method === 'GET' && pathname === '/api/research/status') {
+      sendJSON(res, 200, research.status());
+      return;
+    }
+    if (req.method === 'PUT' && pathname === '/api/research/settings') {
+      if (!/^application\/json(?:\s*;|$)/i.test(req.headers['content-type'] || '')) {
+        throw new HttpError(415, '研究设置需要 JSON 请求');
+      }
+      const body = await readBody(req, 1024);
+      if (!body || typeof body.enabled !== 'boolean') throw new HttpError(400, 'enabled 必须是布尔值');
+      sendJSON(res, 200, research.setEnabled(body.enabled));
+      return;
+    }
+    if (req.method === 'DELETE' && pathname === '/api/research/data') {
+      sendJSON(res, 200, research.clear());
+      return;
+    }
+    if (pathname === '/api/research/submission') {
+      if (req.method === 'GET') {
+        sendJSON(res, 200, researchUpload.status());
+        return;
+      }
+      if (req.method === 'POST') {
+        if (!/^application\/json(?:\s*;|$)/i.test(req.headers['content-type'] || '')) {
+          throw new HttpError(415, '提交研究数据需要 JSON 请求');
+        }
+        const input = await readBody(req, 1024);
+        if (!input || input.confirm !== true || !Number.isInteger(input.recordCount) || input.recordCount < 1) {
+          throw new HttpError(400, '请确认待提交的研究记录数');
+        }
+        sendJSON(res, 200, await researchUpload.submit(input.recordCount));
+        return;
+      }
+    }
+    if (req.method === 'GET' && pathname === '/api/research/export') {
+      if (!research.status().recordCount) throw new HttpError(409, '暂无研究记录可导出');
+      const zip = research.exportZip();
+      res.writeHead(200, {
+        'Content-Type': 'application/zip',
+        'Content-Disposition': 'attachment; filename="cfcoach-research.zip"',
+        'Content-Length': zip.length,
+        'Cache-Control': 'no-store',
+        'X-Content-Type-Options': 'nosniff',
+        'Cross-Origin-Resource-Policy': 'same-origin'
+      });
+      res.end(zip);
+      return;
+    }
+    throw new HttpError(404, 'Not Found');
+  } catch (e) {
+    if (e instanceof HttpError) throw e;
+    if (e instanceof ResearchUploadError) throw new HttpError(e.status, e.message);
+    throw new HttpError(500, '无法处理本地研究数据');
+  }
 }
 
 /* ---------------- 导出 / 导入 ---------------- */
@@ -3749,6 +3889,11 @@ const server = http.createServer(async (req, res) => {
     /* ---- 聊天（SSE） ---- */
     if (method === 'POST' && p === '/api/chat') {
       await handleChat(req, res);
+      return;
+    }
+
+    if (p.startsWith('/api/research/')) {
+      await handleResearch(req, res, p);
       return;
     }
 

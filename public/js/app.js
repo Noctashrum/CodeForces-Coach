@@ -92,6 +92,7 @@
     profileData: null,
     profileEditing: false,
     profileHydrating: false,
+    researchReceipt: null,
     workspace: null      // 本题验证工作区（/api/workspace）
   };
 
@@ -3515,13 +3516,29 @@
       + '<div class="data-stat-item"><div class="data-stat-num">…</div><div class="data-stat-label">活跃对话</div></div>'
       + '<div class="data-stat-item"><div class="data-stat-num">…</div><div class="data-stat-label">已归档</div></div>'
       + '</div>'
-      + '<div class="form-hint">所有对话均以 JSON 文件保存在本机：<code data-ds-dir>…</code><br>'
-      + '🔒 隐私承诺：除调用你配置的模型 API 外，本应用不会向任何第三方上传任何数据。</div></div>'
+      + '<div class="form-hint">所有对话均以 JSON 文件保存在本机：<code data-ds-dir>…</code></div></div>'
       + '<div class="form-group"><label class="form-label">备份与迁移</label>'
       + '<div style="display:flex;gap:10px;flex-wrap:wrap">'
       + '<button class="btn btn-default" data-ds-export>导出全部对话 (JSON)</button>'
       + '<button class="btn btn-default" data-ds-import>导入对话 (JSON)</button>'
       + '</div></div>'
+      + '<section class="form-group" data-ds-research aria-labelledby="research-title">'
+      + '<h2 id="research-title" class="form-label" tabindex="-1">教练问答研究数据</h2>'
+      + '<div class="form-hint">欢迎支持 CF Coach 的迭代。你自愿分享的测试数据会帮助我们改进回答质量、响应速度和稳定性。</div>'
+      + '<label style="display:block;margin-top:10px"><input type="checkbox" data-research-enabled disabled aria-describedby="research-scope"> '
+      + '在本机记录教练问答（默认开启）</label>'
+      + '<div id="research-scope" class="form-hint">开启后，本机最多保存最近 500 轮的题目难度分、响应耗时、失败情况和限长的问答文本。关闭后停止记录，可随时清除已有研究数据。</div>'
+      + '<div class="form-hint">分享的脱敏数据包括题目难度、耗时、失败情况和问答长度区间，排除问答原文、身份信息与密钥。由你决定是否分享。</div>'
+      + '<div class="form-hint" data-research-status role="status">正在读取本机记录…</div>'
+      + '<div style="display:flex;gap:10px;flex-wrap:wrap;margin-top:8px">'
+      + '<button class="btn btn-default" data-research-export disabled>导出脱敏研究包 (ZIP)</button>'
+      + '<button class="btn btn-default" data-research-clear disabled>清除本机研究数据</button>'
+      + '</div>'
+      + '<div data-research-submission hidden style="margin-top:12px">'
+      + '<div class="form-hint" data-research-recipient></div>'
+      + '<button class="btn btn-primary" data-research-submit disabled style="margin-top:6px">一键提交脱敏数据</button>'
+      + '<div class="form-hint" data-research-submit-result role="status"></div>'
+      + '</div></section>'
       + '<div class="form-group"><label class="form-label">诊断包（出问题时发给开发者）</label>'
       + '<div style="display:flex;gap:10px;flex-wrap:wrap">'
       + '<button class="btn btn-default" data-ds-diag>导出诊断包 (TXT)</button>'
@@ -3536,6 +3553,154 @@
       + '<div class="form-group"><label class="form-label">危险操作</label>'
       + '<button class="btn btn-danger" data-ds-clear>清空所有对话</button></div>'
       + '</div>';
+  }
+
+  function updateResearchNotice(research) {
+    $('#research-notice').hidden = research.enabled !== true;
+  }
+
+  function wireResearchSettings(section) {
+    const toggle = section.querySelector('[data-research-enabled]');
+    const exportButton = section.querySelector('[data-research-export]');
+    const clearButton = section.querySelector('[data-research-clear]');
+    const status = section.querySelector('[data-research-status]');
+    const submissionPanel = section.querySelector('[data-research-submission]');
+    const recipient = section.querySelector('[data-research-recipient]');
+    const submitButton = section.querySelector('[data-research-submit]');
+    const submitResult = section.querySelector('[data-research-submit-result]');
+    let research = null;
+    let submission = null;
+    let submitting = false;
+
+    function render(pending) {
+      const disabled = !!pending || submitting || !research;
+      toggle.checked = !!(research && research.enabled);
+      toggle.disabled = disabled;
+      exportButton.disabled = clearButton.disabled = disabled || research.recordCount === 0;
+      status.textContent = pending || (research
+        ? '本机已保存 ' + research.recordCount + ' 条研究记录'
+        : '读取研究数据失败，请重新打开数据页。');
+      const canSubmit = submission && submission.available === true;
+      submissionPanel.hidden = !canSubmit;
+      submitButton.disabled = disabled || !canSubmit || submission.recordCount === 0;
+      if (canSubmit) {
+        recipient.textContent = '活动「' + submission.campaign + '」 · 接收方 ' + submission.recipient
+          + ' · ' + submission.recordCount + ' 条待提交';
+        const receipt = state.researchReceipt;
+        if (receipt && receipt.recipient === submission.recipient && receipt.campaign === submission.campaign && !submitResult.textContent) {
+          submitResult.textContent = receipt.message;
+        }
+      }
+    }
+
+    async function refreshSubmission() {
+      submission = await api('/api/research/submission', { cache: 'no-store' });
+    }
+
+    async function updateResearch(path, options, pending, success, error) {
+      render(pending);
+      try {
+        research = await api(path, options);
+        updateResearchNotice(research);
+        toast(success, 'success');
+        await refreshSubmission().catch(function () { submission = null; });
+      } catch (e) {
+        toast(error, 'error');
+      } finally {
+        render();
+      }
+    }
+
+    const researchStatus = api('/api/research/status').then(function (result) {
+      research = result;
+      updateResearchNotice(research);
+    });
+    Promise.allSettled([researchStatus, refreshSubmission()]).then(function () { render(); });
+
+    toggle.addEventListener('change', function () {
+      const enabled = toggle.checked;
+      updateResearch('/api/research/settings', { method: 'PUT', body: JSON.stringify({ enabled }) },
+        '正在保存设置…', enabled ? '已开启研究数据记录' : '已停止研究数据记录', '保存研究数据设置失败');
+    });
+
+    exportButton.addEventListener('click', async function () {
+      render('正在生成脱敏研究包…');
+      try {
+        const response = await fetch('/api/research/export', { cache: 'no-store' });
+        if (response.status === 409) {
+          research = { enabled: research.enabled, recordCount: 0 };
+          await refreshSubmission().catch(function () { submission = null; });
+          toast('暂无可导出的研究记录', 'info');
+          return;
+        }
+        if (!response.ok) throw new Error('HTTP ' + response.status);
+        const url = URL.createObjectURL(await response.blob());
+        const link = document.createElement('a');
+        link.href = url;
+        link.download = 'cfcoach-research.zip';
+        document.body.appendChild(link);
+        try { link.click(); } finally {
+          link.remove();
+          setTimeout(function () { URL.revokeObjectURL(url); }, 30000);
+        }
+        toast('已发起研究包下载', 'success');
+      } catch (e) {
+        toast('导出研究包失败，请重试', 'error');
+      } finally {
+        render();
+      }
+    });
+
+    submitButton.addEventListener('click', async function () {
+      if (submitting) return;
+      render('正在读取待提交记录…');
+      try {
+        await refreshSubmission();
+      } catch (e) {
+        submitResult.textContent = '无法读取待提交记录，请重试。';
+        return;
+      } finally {
+        render();
+      }
+      if (!section.isConnected || !submission.available || !submission.recordCount) return;
+      const preview = submission;
+      const ok = await confirmModal({
+        title: '提交脱敏研究数据',
+        message: '将向 ' + preview.recipient + ' 提交「' + preview.campaign + '」的 ' + preview.recordCount
+          + ' 条脱敏记录，包含题目难度、耗时、失败情况和问答长度区间。清除本机记录无法撤回已提交的数据。',
+        okText: '确认提交'
+      });
+      if (!ok || submitting || !section.isConnected) return;
+      submitting = true;
+      submitResult.textContent = '正在提交脱敏研究数据…';
+      render();
+      try {
+        const result = await api('/api/research/submission', {
+          method: 'POST', body: JSON.stringify({ confirm: true, recordCount: preview.recordCount })
+        });
+        submission = Object.assign({}, preview, { recordCount: result.remainingCount });
+        const message = '已提交 ' + result.recordCount + ' 条脱敏记录，回执 ' + result.receipt;
+        state.researchReceipt = { recipient: preview.recipient, campaign: preview.campaign, message };
+        submitResult.textContent = message;
+        toast('研究数据已提交', 'success');
+      } catch (e) {
+        submitResult.textContent = (e.message || '提交失败') + '。可重试或导出 ZIP。';
+        await refreshSubmission().catch(function () { /* 保留结果与重试入口 */ });
+      } finally {
+        submitting = false;
+        render();
+      }
+    });
+
+    clearButton.addEventListener('click', async function () {
+      const ok = await confirmModal({
+        title: '清除本机研究数据',
+        message: '将永久删除本机保存的教练问答研究记录。若记录开关保持开启，清除后新发起的问答仍会记录。',
+        okText: '清除记录', danger: true
+      });
+      if (ok) await updateResearch('/api/research/data', { method: 'DELETE' },
+        '正在清除研究数据…', '已清除本机研究数据', '清除本机研究数据失败');
+    });
   }
 
   function wireSettingsBody(root) {
@@ -3823,6 +3988,7 @@
       return;
     }
     if (tab === 'data') {
+      wireResearchSettings(root.querySelector('[data-ds-research]'));
       fetchInfo().then(function (info) {
         if (!info) return;
         root.querySelector('[data-ds-stats]').innerHTML =
@@ -4162,6 +4328,11 @@
       if (state.view === 'settings') switchView('coach');
       else { state.settingsTab = state.settingsTab || 'general'; switchView('settings'); }
     });
+    $('#btn-research-settings').addEventListener('click', function () {
+      state.settingsTab = 'data';
+      switchView('settings');
+      $('#research-title').focus();
+    });
     $('#btn-library').addEventListener('click', function () {
       switchView(state.view === 'library' ? 'coach' : 'library');
     });
@@ -4335,6 +4506,7 @@
       // 托盘按钮仅桌面版显示（Electron preload 提供桥接），web 模式移除；
       // 必须在 bindEvents 之后移除：bindEvents 里绑过这个按钮，先移除会让它拿到 null
       bindEvents();
+      api('/api/research/status').then(updateResearchNotice).catch(function () { /* 状态不可用时保留隐藏 */ });
       if (window.chatbox && window.chatbox.hideToTray) {
         const trayBtn = $('#btn-tray');
         if (trayBtn) trayBtn.hidden = false;

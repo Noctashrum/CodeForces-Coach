@@ -57,7 +57,7 @@ contract → solution ∥ brute force ∥ generator (three isolated agents, in p
   press **▶ Run** to execute your code through the same local runner the harness uses. Next to the editor sits a
   **report pane**: the coach's explanation for this problem stays on screen while you write (the rich HTML document
   when there is one, otherwise the latest text explanation), so you never have to switch pages to reread it.
-- **Local-first** — portable folder, local files, no telemetry, no accounts, no uploads other than your model API.
+- **Local-first** — conversations and coach research records stay on your device. You choose whether to share a de-identified research export.
 
 ---
 
@@ -332,11 +332,14 @@ data/
 ├── cf-problems/<id>.json   # statements + samples fetched successfully (usable offline afterwards)
 ├── cf-fetch.log            # Codeforces fetch log (which window mode succeeded, cache hits)
 ├── profile-card.json       # learner profile (macro level); profile-log.jsonl audits updates (applied / why not)
+├── research-data/          # coach research settings and locally retained turns
 └── window-state.json       # desktop window position
 ```
 
-- No telemetry, no accounts, no analytics. The app talks to exactly two kinds of endpoints: Codeforces
-  (statements, metadata, your own submissions) and the model provider you configured yourself.
+- Coach research recording is on by default. Use **Settings → Data → 教练问答研究数据** to turn it off, clear the local records, or download a ZIP with de-identified metrics and a data dictionary.
+  The ZIP contains timing, outcomes, problem difficulty, and question and answer length ranges. The research copy of the message text stays on your device.
+- A testing build with a configured collector offers in-app submission of the same de-identified metrics after confirmation. See the [collector setup guide](README.zh-CN.md#内测研究数据接收).
+- The app connects to Codeforces for problem and submission data and to your configured model provider for inference.
 - Generated code runs in a restricted sandbox for Python/Node (own temp dir, network off by default).
   **C++ cannot be sandboxed that way** — only timeouts and process-tree cleanup apply, so use models you trust.
 - The rich document runs in a sandboxed iframe with a CSP that blocks all external requests.
