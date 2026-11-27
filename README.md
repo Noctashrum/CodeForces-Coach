@@ -338,8 +338,7 @@ data/
 
 - Coach research recording is on by default. Use **Settings → Data → 教练问答研究数据** to turn it off, clear the local records, or download the research ZIP.
   It includes per-turn timing, failures, model retries, problem difficulty, and scrubbed question and answer text. Each turn can also include the available problem statement, samples, and solution, brute-force, and generator source files.
-- When a collector is configured, confirming submission sends the full ZIP for the pending turns. Download the ZIP first to review the text, samples, and code you intend to share. The settings page shows the recipient, campaign, and number of turns awaiting submission.
-- Upgrade the collector before deploying clients that submit version 3 ZIPs. The updated collector still accepts legacy JSON, provides batch CSVs, and lets administrators retrieve the original ZIP by receipt. See the [collector setup guide](README.zh-CN.md#内测研究数据接收).
+- Download the ZIP to review its text, samples, and code. Share the downloaded file manually when you are ready.
 - The app connects to Codeforces for problem and submission data and to your configured model provider for inference.
 - Generated code runs in a restricted sandbox for Python/Node (own temp dir, network off by default).
   **C++ cannot be sandboxed that way** — only timeouts and process-tree cleanup apply, so use models you trust.

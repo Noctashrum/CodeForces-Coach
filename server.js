@@ -29,7 +29,6 @@ const cfreview = require('./lib/cfreview');
 const diagbundle = require('./lib/diagbundle');
 const ideLib = require('./lib/ide');
 const { createResearchStore } = require('./lib/research-data');
-const { createResearchUpload, readDestination, ResearchUploadError } = require('./lib/research-upload');
 const { isFailureCategory, modelHttpFailureCategory, getModelFailureCategory, tagModelFailure, emitModelEvent } = require('./lib/research-diagnostics');
 const { cleanResearchExcerpt, scrubResearchMaterial } = require('./lib/research-excerpt');
 const { captureReproduction } = require('./lib/research-reproduction');
@@ -69,10 +68,6 @@ function ensureDir(dir) {
 }
 ensureDir(DATA_DIR); ensureDir(CONV_DIR); ensureDir(ARCH_DIR);
 const research = createResearchStore(DATA_DIR);
-let researchDestination = null;
-try { researchDestination = readDestination(ROOT); }
-catch { console.log('[research] 接收地址或内测批次配置无效'); }
-const researchUpload = createResearchUpload(research, researchDestination);
 cf.setCacheDir(DATA_DIR);   // 题目总表落盘缓存（data/cache/problemset.json），断网也能查 rating/tags
 workspace.setRoot(DATA_DIR); // 每题工作区（data/workspace/<会话id>/）：题解 / 暴力 / 生成器缓冲区
 ideLib.setRoot(DATA_DIR);    // 内嵌 IDE 的代码状态（data/ide/<题号>.json）：一题一份，跨会话复用
@@ -2806,7 +2801,7 @@ function recordResearchTurn(turn, mode, durationMs) {
 
 function researchPrivateValues() {
   const cfg = loadConfig();
-  return [cfg.cfHandle, researchDestination?.campaignToken, ...cfg.providers.flatMap((provider) => [
+  return [cfg.cfHandle, process.env.CFCOACH_RESEARCH_CAMPAIGN_TOKEN, ...cfg.providers.flatMap((provider) => [
     provider?.apiKey,
     ...Object.entries(provider?.extraHeaders || {}).filter(([name]) => /auth|token|cookie|key|secret/i.test(name)).map(([, value]) => value)
   ])];
@@ -2829,12 +2824,6 @@ function sendResearchZip(res, name, zip) {
   res.end(zip);
 }
 
-function requireResearchJson(req) {
-  if (!/^application\/json(?:\s*;|$)/i.test(req.headers['content-type'] || '')) {
-    throw new HttpError(415, '研究数据操作需要 JSON 请求');
-  }
-}
-
 async function handleResearch(req, res, pathname) {
   if (!isLocalResearchRequest(req)) throw new HttpError(403, '研究数据只能从本机应用访问');
   try {
@@ -2843,7 +2832,9 @@ async function handleResearch(req, res, pathname) {
       return;
     }
     if (req.method === 'PUT' && pathname === '/api/research/settings') {
-      requireResearchJson(req);
+      if (!/^application\/json(?:\s*;|$)/i.test(req.headers['content-type'] || '')) {
+        throw new HttpError(415, '研究设置需要 JSON 请求');
+      }
       const body = await readBody(req, 1024);
       if (!body || typeof body.enabled !== 'boolean') throw new HttpError(400, 'enabled 必须是布尔值');
       sendJSON(res, 200, research.setEnabled(body.enabled));
@@ -2853,21 +2844,6 @@ async function handleResearch(req, res, pathname) {
       sendJSON(res, 200, research.clear());
       return;
     }
-    if (pathname === '/api/research/submission') {
-      if (req.method === 'GET') {
-        sendJSON(res, 200, researchUpload.status());
-        return;
-      }
-      if (req.method === 'POST') {
-        requireResearchJson(req);
-        const input = await readBody(req, 1024);
-        if (!input || input.confirm !== true || !Number.isInteger(input.recordCount) || input.recordCount < 1) {
-          throw new HttpError(400, '请确认待提交的研究记录数');
-        }
-        sendJSON(res, 200, await researchUpload.submit(input.recordCount, researchPackageSanitizer()));
-        return;
-      }
-    }
     if (req.method === 'GET' && pathname === '/api/research/export') {
       if (!research.status().recordCount) throw new HttpError(409, '暂无研究记录可导出');
       sendResearchZip(res, 'cfcoach-research.zip', research.exportZip(researchPackageSanitizer()));
@@ -2876,7 +2852,6 @@ async function handleResearch(req, res, pathname) {
     throw new HttpError(404, 'Not Found');
   } catch (e) {
     if (e instanceof HttpError) throw e;
-    if (e instanceof ResearchUploadError) throw new HttpError(e.status, e.message);
     throw new HttpError(500, '无法处理本地研究数据');
   }
 }

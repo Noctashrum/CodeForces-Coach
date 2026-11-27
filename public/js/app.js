@@ -92,7 +92,6 @@
     profileData: null,
     profileEditing: false,
     profileHydrating: false,
-    researchReceipt: null,
     workspace: null      // 本题验证工作区（/api/workspace）
   };
 
@@ -3527,16 +3526,11 @@
       + '<label style="display:block;margin-top:10px"><input type="checkbox" data-research-enabled disabled aria-describedby="research-scope"> '
       + '在本机记录教练问答（默认开启）</label>'
       + '<div id="research-scope" class="form-hint">开启后，本机最多保存最近 500 轮的题目难度分、响应耗时、失败情况和限长的问答文本，并保留最多 100 份复现记录。关闭后停止记录，可随时清除已有研究数据。</div>'
-      + '<div class="form-hint">研究包包含每轮问答的统计和脱敏问答内容，也包含已留存的原始题面、样例及题解、暴力解、数据生成器等源码。可以先下载 ZIP 检查内容，再决定是否提交。</div>'
+      + '<div class="form-hint">研究包包含每轮问答的统计和脱敏问答内容，也包含已留存的题面、样例及题解、暴力解、数据生成器等源码。可下载 ZIP 检查内容，再决定是否自行分享该文件。</div>'
       + '<div class="form-hint" data-research-status role="status">正在读取本机记录…</div>'
       + '<div style="display:flex;gap:10px;flex-wrap:wrap;margin-top:8px">'
       + '<button class="btn btn-default" data-research-export disabled>导出研究包 (ZIP)</button>'
       + '<button class="btn btn-default" data-research-clear disabled>清除本机研究数据</button>'
-      + '</div>'
-      + '<div data-research-submission hidden style="margin-top:12px">'
-      + '<div class="form-hint" data-research-recipient></div>'
-      + '<button class="btn btn-primary" data-research-submit disabled style="margin-top:6px">一键提交研究包</button>'
-      + '<div class="form-hint" data-research-submit-result role="status"></div>'
       + '</div></section>'
       + '<div class="form-group"><label class="form-label">诊断包（出问题时发给开发者）</label>'
       + '<div style="display:flex;gap:10px;flex-wrap:wrap">'
@@ -3563,38 +3557,16 @@
     const exportButton = section.querySelector('[data-research-export]');
     const clearButton = section.querySelector('[data-research-clear]');
     const status = section.querySelector('[data-research-status]');
-    const submissionPanel = section.querySelector('[data-research-submission]');
-    const recipient = section.querySelector('[data-research-recipient]');
-    const submitButton = section.querySelector('[data-research-submit]');
-    const submitResult = section.querySelector('[data-research-submit-result]');
     let research = null;
-    let submission = null;
-    let submitting = false;
 
     function render(pending) {
-      const disabled = !!pending || submitting || !research;
+      const disabled = !!pending || !research;
       toggle.checked = !!(research && research.enabled);
       toggle.disabled = disabled;
       exportButton.disabled = clearButton.disabled = disabled || research.recordCount === 0;
       status.textContent = pending || (research
         ? '本机已保存 ' + research.recordCount + ' 条研究记录'
         : '读取研究数据失败，请重新打开数据页。');
-      const canSubmit = submission && submission.available === true;
-      submissionPanel.hidden = !canSubmit;
-      submitButton.disabled = disabled || !canSubmit || submission.recordCount === 0;
-      if (canSubmit) {
-        recipient.textContent = '活动「' + submission.campaign + '」 · 接收方 ' + submission.recipient
-          + ' · ' + submission.recordCount + (submission.pending ? ' 条待重试' : ' 条待提交');
-        submitButton.textContent = submission.pending ? '重试提交研究包' : '一键提交研究包';
-        const receipt = state.researchReceipt;
-        if (receipt && receipt.recipient === submission.recipient && receipt.campaign === submission.campaign && !submitResult.textContent) {
-          submitResult.textContent = receipt.message;
-        }
-      }
-    }
-
-    async function refreshSubmission() {
-      submission = await api('/api/research/submission', { cache: 'no-store' });
     }
 
     async function updateResearch(path, options, pending, success, error) {
@@ -3603,7 +3575,6 @@
         research = await api(path, options);
         updateResearchNotice(research);
         toast(success, 'success');
-        await refreshSubmission().catch(function () { submission = null; });
       } catch (e) {
         toast(error, 'error');
       } finally {
@@ -3611,11 +3582,11 @@
       }
     }
 
-    const researchStatus = api('/api/research/status').then(function (result) {
+    api('/api/research/status').then(function (result) {
       research = result;
       updateResearchNotice(research);
-    });
-    Promise.allSettled([researchStatus, refreshSubmission()]).then(function () { render(); });
+      render();
+    }).catch(function () { render(); });
 
     toggle.addEventListener('change', function () {
       const enabled = toggle.checked;
@@ -3629,7 +3600,6 @@
         const response = await fetch('/api/research/export', { cache: 'no-store' });
         if (response.status === 409) {
           research = { enabled: research.enabled, recordCount: 0 };
-          await refreshSubmission().catch(function () { submission = null; });
           toast('暂无可导出的研究记录', 'info');
           return;
         }
@@ -3650,41 +3620,6 @@
       } catch (e) {
         toast(e.message || '导出研究包失败，请重试。', 'error');
       } finally {
-        render();
-      }
-    });
-
-    submitButton.addEventListener('click', async function () {
-      if (submitting) return;
-      submitting = true;
-      render('正在读取待提交记录…');
-      try {
-        await refreshSubmission();
-        if (!section.isConnected || !submission.available || !submission.recordCount) return;
-        const preview = submission;
-        const ok = await confirmModal({
-          title: preview.pending ? '重试提交研究包' : '提交研究包',
-          message: '将向 ' + preview.recipient + (preview.pending ? ' 重试提交' : ' 提交') + '「' + preview.campaign + '」的 '
-            + preview.recordCount + ' 条研究记录。\n\n研究包包含每轮的统计和脱敏问答，以及已留存的原始题面、样例、题解、暴力解和数据生成器等源码。'
-            + '你可以取消并先导出 ZIP 检查内容。清除本机记录无法撤回已提交的数据。',
-          okText: '确认提交研究包'
-        });
-        if (!ok || !section.isConnected) return;
-        submitResult.textContent = '正在提交研究包…';
-        render();
-        const result = await api('/api/research/submission', {
-          method: 'POST', body: JSON.stringify({ confirm: true, recordCount: preview.recordCount })
-        });
-        submission = Object.assign({}, preview, { recordCount: result.remainingCount, pending: false });
-        const message = '已提交 ' + result.recordCount + ' 条研究记录，回执 ' + result.receipt;
-        state.researchReceipt = { recipient: preview.recipient, campaign: preview.campaign, message };
-        submitResult.textContent = message;
-        toast('研究数据已提交', 'success');
-      } catch (e) {
-        submitResult.textContent = (e.message || '提交失败') + '。可重试或导出 ZIP。';
-        await refreshSubmission().catch(function () { /* 保留结果与重试入口 */ });
-      } finally {
-        submitting = false;
         render();
       }
     });

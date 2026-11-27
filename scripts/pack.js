@@ -99,6 +99,7 @@ async function main() {
     win32metadata: { Console: false },
     ignore: [
       /^\/data($|\/)/,
+      /^\/cfcoach-research-campaign\.json$/,
       /^\/dist($|\/)/,
       /^\/\.test-data($|\/)/,
       /^\/\.pack-data-backup($|\/)/,

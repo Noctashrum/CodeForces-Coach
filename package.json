@@ -21,7 +21,6 @@
   "scripts": {
     "start": "node server.js",
     "app": "electron .",
-    "research:collector": "node scripts/research-collector.js",
     "diag": "node scripts/diag.js",
     "icon": "node scripts/gen-icon.js",
     "pack": "node scripts/pack.js",
